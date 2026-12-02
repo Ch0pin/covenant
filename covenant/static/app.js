@@ -335,6 +335,8 @@ async function selectRoom(id) {
   const readCursor = roomReadCursors[id] || 0;
   const [room, messages] = await Promise.all([api(`/api/rooms/${id}`), api(`/api/rooms/${id}/messages?before=9223372036854775807&limit=${FIRST_PAGE}&focus_after=${readCursor}`)]);
   if (generation !== state.generation || !state.me) return;
+  // Invalidate refresh/history requests started for the old room while this selection loaded.
+  state.generation++;
   clearReplyTarget();
   updateRoom(room); state.agents = room.agents; state.cursor = messages.next_cursor;
   state.first = messages.messages[0]?.id || 0; state.pending = null;
@@ -1093,16 +1095,16 @@ async function refreshCurrent() {
   let room, result;
   try { [room, result] = await Promise.all([api(`/api/rooms/${id}`), api(`/api/rooms/${id}/messages?after=${state.cursor}`)]); }
   catch (error) {
-    if (generation !== state.generation || !state.me) return;
+    if (generation !== state.generation || state.room?.id !== id || !state.me) return;
     if (error.status === 404) {clearConversation(); await refreshRooms(); return;}
     throw error;
   }
-  if (generation !== state.generation || !state.me) return;
+  if (generation !== state.generation || state.room?.id !== id || !state.me) return;
   updateRoom(room); state.agents = room.agents; renderAgents(); refreshMessageAvatars();
   if (!$("#mention-picker").hidden) updateMentions();
   appendMessages(result.messages); state.cursor = Math.max(state.cursor, result.next_cursor); markCurrentRoomRead();
   await refreshThreads();
-  if (generation !== state.generation) return;
+  if (generation !== state.generation || state.room?.id !== id) return;
   await refreshReceipts(id, generation);
 }
 async function refresh() {
