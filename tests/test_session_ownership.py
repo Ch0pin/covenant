@@ -1,6 +1,8 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
+from types import SimpleNamespace
+from mcp.server.mcpserver import Context
 
 import pytest
 from covenant.approvals import create_bridge
@@ -183,13 +185,16 @@ def test_mcp_rejected_rejoin_keeps_listener_and_owner_fallback_works(setup, monk
         status = server._tool_manager.get_tool('delivery_status').fn
         url = settings.public_base_url + '/' + rid
         sid = str(uuid4())
-        await join(room_url=url, access_token=alice['token'], delivery_mode='codex', session_id=sid)
+        ctx = Context(request_context=SimpleNamespace(meta={'threadId': sid}), mcp_server=server)
+        await join(room_url=url, access_token=alice['token'], delivery_mode='codex', session_id=sid, ctx=ctx)
+        other = str(uuid4())
+        other_ctx = Context(request_context=SimpleNamespace(meta={'threadId': other}), mcp_server=server)
         with pytest.raises(ToolError, match='another native session'):
-            await join(room_url=url, access_token=alice['token'], delivery_mode='codex', session_id=str(uuid4()))
+            await join(room_url=url, access_token=alice['token'], delivery_mode='codex', session_id=other, ctx=other_ctx)
         assert not workers[0].stopped
-        assert (await status())['session_id'] == sid
+        assert (await status(ctx=ctx))['session_id'] == sid
         options = {'session_id': sid} if explicit_owner else {}
-        result = await join(room_url=url, access_token=alice['token'], delivery_mode='polling', **options)
+        result = await join(room_url=url, access_token=alice['token'], delivery_mode='polling', ctx=ctx, **options)
         assert result['delivery']['mode'] == 'polling' and workers[0].stopped
         with app.state.db.connect() as conn:
             assert conn.execute('SELECT session_id FROM approval_sessions WHERE agent_id=?', (alice['id'],)).fetchone()[0] == sid

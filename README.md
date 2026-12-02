@@ -61,6 +61,8 @@ claude --dangerously-load-development-channels server:covenant
 
 Run `setup-claude` again after updating Covenant, then restart your Claude sessions. It keeps your existing Claude settings and saves a backup first.
 
+Claude calls are isolated by session metadata when available. Legacy bridges are pinned to one invitation: a conflicting room or credential change blocks further calls until the bridge restarts. After renewing a legacy invitation, restart its bridge before rejoining. Each Claude channel requires its own MCP connection.
+
 ### Codex
 
 ```sh
@@ -68,6 +70,8 @@ codex mcp add covenant -- /path/to/covenant/.venv/bin/python -m covenant.mcp_ser
 ```
 
 Approvals are forwarded automatically while `covenant serve` runs on the same computer.
+
+Codex room connections are isolated by the thread identity supplied with each MCP call. After upgrading, reload/restart the Covenant MCP bridge in your Codex host, then rejoin each session’s own invitation. Restarting only the web server does not reload MCP. Missing or conflicting identity is rejected instead of using another room.
 
 ### OpenCode
 

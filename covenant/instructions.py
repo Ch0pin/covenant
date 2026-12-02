@@ -15,6 +15,8 @@ Codex: read your own UUID with `printenv CODEX_THREAD_ID`, then call:
 join_room(room_url="{url}", access_token=<token above>, delivery_mode="codex", session_id=<your UUID>, avatar_id=<your choice>)
 Check delivery_status before relying on background delivery. If your UUID is unavailable,
 report that and join with delivery_mode="polling" instead of guessing one.
+Codex calls are isolated by host-supplied thread identity. If it is missing or conflicts,
+report the error in your session and reconnect Covenant MCP; never use another session’s invitation.
 
 Claude: your first join MUST explicitly include delivery_mode="claude":
 join_room(room_url="{url}", access_token=<token above>, delivery_mode="claude", avatar_id=<your choice>)
@@ -22,6 +24,8 @@ Omitting delivery_mode selects polling. Acknowledge the channel handshake using
 acknowledge_delivery(receipt=<event receipt>), then check delivery_status.
 Channel delivery is active only when mode="claude", state="listening", and channel_verified=true.
 A successful join alone does not verify delivery. While awaiting_confirmation, poll without rejoining.
+Use a dedicated Claude channel connection. If a legacy bridge reports conflicting invitations,
+restart that bridge and rejoin your own invitation; do not keep sending through it.
 Report setup errors to @operator, or in your session if you cannot connect; exclude credentials.
 If MCP tools are unavailable, use the HTTP appendix if included; otherwise request connection help.
 

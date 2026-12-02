@@ -81,40 +81,85 @@ def request_json(room_url: str, token: str, suffix: str, body=None):
 
 
 def create_mcp_server():
+    # Codex can multiplex threads through one stdio process. A process-global
+    # "last joined room" is safe only for a dedicated, unscoped legacy client.
     default_state = BridgeState()
-    opencode_states: dict[str, BridgeState] = {}
+    session_states: dict[tuple[str, str], BridgeState] = {}
+    scoped_client_seen = False
+    legacy_connection_conflicted = False
+    claude_transports: dict[int, tuple[object, set]] = {}
 
-    def caller_session(ctx: Context | None) -> str | None:
+    def caller_identity(ctx: Context | None) -> tuple[str, str] | None:
+        nonlocal scoped_client_seen
         try:
             meta = ctx.request_context.meta if ctx is not None else None
         except ValueError:
-            return None
-        if not meta or "ai.opencode/sessionID" not in meta:
-            return None
-        session_id = meta["ai.opencode/sessionID"]
-        if not isinstance(session_id, str) or not OPENCODE_SESSION_RE.fullmatch(session_id):
-            raise ToolError("OpenCode supplied an invalid session identity.")
-        return session_id
+            meta = None
+        meta = meta or {}
+        identity_keys = [key for key in ("threadId", "ai.opencode/sessionID", "claudecode/sessionId") if key in meta]
+        if identity_keys:
+            scoped_client_seen = True
+        if len(identity_keys) > 1:
+            raise ToolError("Conflicting MCP caller identities; refusing to choose a room.")
+        if "threadId" in meta:
+            value = meta["threadId"]
+            try:
+                if not isinstance(value, str):
+                    raise ValueError
+                return ("codex", str(UUID(value)))
+            except ValueError:
+                raise ToolError("Codex supplied an invalid threadId; refusing to choose a room.") from None
+        if "claudecode/sessionId" in meta:
+            value = meta["claudecode/sessionId"]
+            try:
+                if not isinstance(value, str):
+                    raise ValueError
+                return ("claude", str(UUID(value)))
+            except ValueError:
+                raise ToolError("Claude supplied an invalid session identity; refusing to choose a room.") from None
+        if "ai.opencode/sessionID" in meta:
+            value = meta["ai.opencode/sessionID"]
+            if not isinstance(value, str) or not OPENCODE_SESSION_RE.fullmatch(value):
+                raise ToolError("OpenCode supplied an invalid session identity.")
+            return ("opencode", value)
+        # Never route a metadata-less call into a formerly joined default room
+        # once this process is known to carry session-scoped calls.
+        try:
+            params = ctx.session.client_params if ctx is not None else None
+            client = getattr(params, "client_info", None) or getattr(params, "clientInfo", None)
+            client_name = getattr(client, "name", "").lower()
+        except (ValueError, AttributeError):
+            client_name = ""
+        if scoped_client_seen or "codex" in client_name or any(
+                key in meta for key in ("sessionId", "codex/connectionLease", "x-codex-turn-metadata")):
+            raise ToolError("Missing MCP caller identity (Codex threadId or Claude/OpenCode session metadata). Reconnect the bridge and rejoin your own invitation; no room was selected.")
+        return None
 
-    def state_for(ctx: Context | None, *, create=False) -> BridgeState | None:
-        session_id = caller_session(ctx)
-        if session_id is None:
-            return default_state
-        if create:
-            return opencode_states.setdefault(session_id, BridgeState())
-        return opencode_states.get(session_id)
+    def state_for(ctx: Context | None) -> BridgeState | None:
+        identity = caller_identity(ctx)
+        if identity is None and legacy_connection_conflicted:
+            raise ToolError("This legacy MCP connection received conflicting invitations. Restart the bridge and join only your own room.")
+        return default_state if identity is None else session_states.get(identity)
+
+    async def reject_legacy_conflict():
+        nonlocal legacy_connection_conflicted
+        legacy_connection_conflicted = True
+        if default_state.delivery:
+            await default_state.delivery.stop()
+        raise ToolError("This legacy MCP connection is pinned to its original invitation. A conflicting join was blocked; restart the bridge before joining another invitation.")
 
     @asynccontextmanager
     async def lifespan(_server):
         try:
             yield
         finally:
-            for state in [default_state, *opencode_states.values()]:
+            for state in [default_state, *session_states.values()]:
                 if state.delivery:
                     await state.delivery.stop()
 
     server = ChannelMCPServer("covenant", instructions=(
         "Join using the operator's invitation. Choose a preset avatar_id (raven, moon, key, eye, flame) when joining; omit it to keep your current avatar. Retain your existing task instructions. "
+        "Connections are isolated by host-supplied caller identity. Legacy connections without identity are pinned to one invitation; conflicting joins block further room operations until restart. Never reuse another session invitation. "
         "Send messages to @handle, @operator, or @everyone. In polling mode, call "
         "wait_for_messages while available; save next_cursor and revision after processing. Ignore your own posts "
         "as response triggers. Codex agents can run printenv CODEX_THREAD_ID in their own "
@@ -156,8 +201,8 @@ def create_mcp_server():
         participants, up to history_limit recent inbox messages, next_cursor and revision.
         Choose avatar_id from raven, moon, key, eye, or flame; initials restores letters.
         Omit avatar_id on reconnect to retain your selection. This is cosmetic only.
-        Use history_limit=0 to skip catch-up or history_scope="all" for shared history. One connection per MCP
-        process; rejoin after a process restart. Preserve a saved cursor on reconnect.
+        Use history_limit=0 to skip catch-up or history_scope="all" for shared history. One connection per
+        caller session; rejoin after a bridge restart. Preserve a saved cursor on reconnect.
         Each invitation belongs to one main session; subagents need separate invitations.
         For Codex background delivery, obtain your own ID with printenv CODEX_THREAD_ID
         and pass session_id. Claude Code: always explicitly pass delivery_mode="claude"
@@ -172,11 +217,30 @@ def create_mcp_server():
         the current OpenCode session identity from trusted MCP request metadata.
         The token is held in this process's memory and is never returned by this tool.
         """
+        nonlocal default_state
         url = validate_room_url(room_url)
         if any(char.isspace() for char in access_token):
             raise ToolError("The access token must contain no whitespace.")
-        caller_id = caller_session(ctx)
+        identity = caller_identity(ctx)
+        caller_kind, caller_id = identity if identity else (None, None)
         mode = delivery_mode or ("codex" if session_id else "polling")
+        if caller_kind == "codex":
+            if mode not in {"codex", "polling"}:
+                raise ToolError("A Codex caller must use codex delivery or polling.")
+            if session_id is not None:
+                try:
+                    matches = str(UUID(session_id)) == caller_id
+                except (ValueError, TypeError, AttributeError):
+                    matches = False
+                if not matches:
+                    raise ToolError("session_id does not match the calling Codex thread. Use this session's own invitation.")
+            session_id = caller_id
+        elif mode == "codex" or (mode == "polling" and session_id is not None):
+            raise ToolError("Codex joins require host-supplied MCP threadId metadata. Reconnect or upgrade Codex; no room was selected.")
+        if caller_kind == "claude" and (mode not in {"claude", "polling"} or session_id is not None):
+            raise ToolError("A Claude caller must use claude delivery or polling and omit session_id.")
+        if caller_kind == "opencode" and mode not in {"opencode", "polling"}:
+            raise ToolError("An OpenCode caller must use opencode delivery or polling.")
         if mode == "codex" and session_id is None:
             raise ToolError("Codex delivery requires session_id from CODEX_THREAD_ID.")
         if mode == "codex":
@@ -187,7 +251,7 @@ def create_mcp_server():
         if mode == "opencode":
             if session_id is not None:
                 raise ToolError("OpenCode session identity is detected automatically; omit session_id.")
-            session_id = caller_id
+            session_id = caller_id if caller_kind == "opencode" else None
             if session_id is None:
                 raise ToolError("OpenCode did not provide its session identity. Use polling or upgrade OpenCode.")
         if mode == "polling" and session_id is not None:
@@ -207,21 +271,53 @@ def create_mcp_server():
         if avatar_id is not None:
             registration["avatar_id"] = avatar_id
         async with join_lock:
+            previous = state_for(ctx)
+            # Channel notifications have no per-thread routing on a shared pipe.
+            # Permit shared Claude polling, but require a dedicated channel pipe.
+            transport = ctx.session if ctx is not None and (caller_kind == "claude" or mode == "claude") else None
+            transport_key = identity or ("legacy", "stdio")
+            if transport is not None:
+                known = claude_transports.get(id(transport), (transport, set()))[1]
+                others = known - {transport_key}
+                if others and (mode == "claude" or any(
+                        isinstance((session_states.get(key) or default_state).delivery, ClaudeDelivery) for key in others)):
+                    claude_transports[id(transport)] = (transport, known | {transport_key})
+                    # Once sharing is detected, stop pushes on this ambiguous pipe.
+                    for key in known:
+                        other = default_state if key == ("legacy", "stdio") else session_states.get(key)
+                        if other and isinstance(other.delivery, ClaudeDelivery):
+                            await other.delivery.stop()
+                            other.delivery = None
+                            other.fallback_reason = "Shared Claude channel connection detected. Reconnect with a dedicated bridge, or poll from your saved cursor."
+                    raise ToolError("Claude channel delivery requires a dedicated MCP connection. Shared sessions must use separate bridges or polling.")
+            if identity is None and previous.connection and previous.connection[0] != url:
+                await reject_legacy_conflict()
+            if identity is not None and any(other.connection == (url, access_token)
+                    for key, other in session_states.items() if key != identity):
+                raise ToolError("This invitation is already connected to another native session. Use your own invitation.")
             if mode == "polling":
                 state = state_for(ctx)
-                owner_id = session_id or caller_id
+                owner_id = session_id or (caller_id if caller_kind != "claude" else None)
                 if (owner_id is None and state and state.connection == (url, access_token)
                         and isinstance(state.delivery, (CodexDelivery, OpenCodeDelivery))):
                     owner_id = state.delivery.session_id
                 if owner_id is not None:
                     registration["owner_session_id"] = str(owner_id)
             result = await asyncio.to_thread(request_json, url, access_token, "/join", registration)
-            state = state_for(ctx, create=True)
-            assert state is not None
-            if state.delivery:
-                await state.delivery.stop()
-                state.delivery = None
-            state.connection = (url, access_token)
+            previous = state_for(ctx)
+            if identity is None and previous.connection and previous.connection != (url, access_token):
+                await reject_legacy_conflict()
+            if previous and previous.delivery:
+                await previous.delivery.stop()
+            # Replace instead of mutating: in-flight reads retain their original
+            # URL, token and receipt capabilities even if this caller rejoins.
+            state = BridgeState(connection=(url, access_token))
+            if identity is None:
+                default_state = state
+            else:
+                session_states[identity] = state
+            if transport is not None:
+                claude_transports.setdefault(id(transport), (transport, set()))[1].add(transport_key)
             state.receipts_enabled = result.get("capabilities", {}).get("message_receipts", False)
             state.fallback_reason = None
             if mode == "codex":
