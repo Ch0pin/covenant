@@ -51,3 +51,13 @@ test('renders reported errors as text and preserves unchanged detail elements',(
   assert.equal(f.article.querySelectorAll('img').length,0);
   f.update([row]);assert.equal(f.article.querySelector('details'),details);
 });
+
+test('only outstanding active recipients keep a message in the polling set',()=>{
+ const f=fixture(),done={...receipt,status:'answered'};
+ f.update([done,{...receipt,handle:'second',status:'acknowledged'}]);
+ assert.equal(f.article.dataset.pendingReceipt,'true');
+ f.update([done,{...receipt,handle:'second',revoked:true}]);
+ assert.equal(f.article.dataset.pendingReceipt,'false');
+ f.update([done]);assert.equal(f.article.dataset.pendingReceipt,'false');
+ f.update([]);assert.equal(f.article.dataset.pendingReceipt,'false');
+});

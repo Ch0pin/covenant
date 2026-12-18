@@ -1,7 +1,7 @@
 "use strict";
 const $ = (selector) => document.querySelector(selector);
-const state = {me: null, csrf: "", archived: false, rooms: [], room: null, agents: [], cursor: 0, first: 0, generation: 0, loading: false, pending: null, replyTo: null};
-// Messages shown when a chat opens, and per older page loaded while scrolling up.
+const state = {me: null, csrf: "", archived: false, rooms: [], room: null, agents: [], cursor: 0, first: 0, page: null, generation: 0, loading: false, pending: null, replyTo: null};
+// Initial window and subsequent pages, in either direction.
 const FIRST_PAGE = 10, OLDER_PAGE = 20;
 $("#theme-select").value = document.documentElement.dataset.theme || "covenant";
 $("#theme-select").onchange = event => {event.target.value = CovenantTheme.apply(event.target.value);};
@@ -140,7 +140,7 @@ function showLogin() {
   resetComposer(); clearReplyTarget();
   hideMentions();
   resetNotifications();
-  closeRoomMenu(); state.me = null; window.dispatchEvent(new Event("covenant-login-change")); state.csrf = ""; state.room = null; state.generation++; applyPanelPreferences();
+  closeRoomMenu(); state.me = null; window.dispatchEvent(new Event("covenant-login-change")); state.csrf = ""; state.room = null; state.page = null; state.generation++; applyPanelPreferences();
   $("#workspace").hidden = true; $("#login-screen").hidden = false;
   $("#messages").replaceChildren(); $("#room-list").replaceChildren(); $("#agent-list").replaceChildren();
   clearInvite(); document.querySelectorAll("dialog[open]").forEach(d => d.close());
@@ -158,7 +158,7 @@ function roomHasUnread(room) {return (room.latest_agent_message_id || 0) > (room
 function roomHasUnreadForOperator(room) {return (room.latest_operator_message_id || 0) > (roomReadCursors[room.id] || 0);}
 function markCurrentRoomRead() {
   const scroll = $("#message-scroll");
-  if (!state.me || !state.room || document.visibilityState !== "visible" || scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight >= 100) return;
+  if (!state.me || !state.room || state.page?.hasNewer || document.visibilityState !== "visible" || scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight >= 100) return;
   if (state.cursor <= (roomReadCursors[state.room.id] || 0)) return;
   roomReadCursors[state.room.id] = state.cursor;
   try {localStorage.setItem(`covenant-read:${state.me.username}`, JSON.stringify(roomReadCursors));} catch {}
@@ -291,6 +291,15 @@ async function refreshRooms() {
   const result = await api(`/api/rooms?archived=${archived}`);
   if (archived !== state.archived || !state.me) return;
   state.rooms = result.rooms;
+  // While reading earlier pages, use the sidebar watermark for live activity.
+  if (state.page?.hasNewer) {
+    const latest = state.rooms.find(room => room.id === state.room.id)?.latest_agent_message_id;
+    if (latest > state.page.latestAgentId) {
+      state.page.latestAgentId = latest;
+      pendingScrollActivity = true;
+      updateScrollBottomButton();
+    }
+  }
   if (state.room && !state.rooms.some(room => room.id === state.room.id)) clearConversation();
   renderRooms();
 }
@@ -311,9 +320,15 @@ $("#active-tab").onclick = () => setFilter(false).catch(e => toast(e.message));
 $("#archived-tab").onclick = () => setFilter(true).catch(e => toast(e.message));
 function updateRoom(room) {
   if ("file_locks" in room || state.room?.id !== room.id) renderFileLocks(room.file_locks, room.id);
-  state.room = room; applyPanelPreferences();
+  const previous = state.room;
+  state.room = room;
+  if (previous?.id === room.id && previous.status === room.status &&
+      previous.title === room.title && previous.objective === room.objective) return;
+  applyPanelPreferences();
   if (room.status === "archived") clearReplyTarget();
-  document.querySelectorAll(".reply-button").forEach(button => {button.disabled = room.status === "archived";});
+  if (previous?.id === room.id && previous.status !== room.status) {
+    document.querySelectorAll(".reply-button").forEach(button => {button.disabled = room.status === "archived";});
+  }
   $("#no-messages h2").textContent = room.status === "archived" ? "No messages in this archive." : "The room is ready.";
   $("#no-messages p").textContent = room.status === "archived" ? "Restore the conversation to continue." : "Invite an agent or send the first message.";
   $("#room-title").textContent = room.title; $("#room-title").title = room.title; $("#room-status").textContent = room.status;
@@ -338,12 +353,11 @@ async function selectRoom(id) {
   // Invalidate refresh/history requests started for the old room while this selection loaded.
   state.generation++;
   clearReplyTarget();
-  updateRoom(room); state.agents = room.agents; state.cursor = messages.next_cursor;
-  state.first = messages.messages[0]?.id || 0; state.pending = null;
-  $("#messages").replaceChildren(); resetComposer(); $("#message-error").textContent = "";
+  updateRoom(room); state.agents = room.agents; state.pending = null;
+  resetComposer(); $("#message-error").textContent = "";
   $("#empty-state").hidden = true; $("#conversation").hidden = false;
-  $("#load-older").hidden = !(messages.has_older ?? messages.has_more);
-  appendMessages(messages.messages); renderAgents(); renderRooms();
+  showMessagePage(messages);
+  renderAgents(); renderRooms();
   history.replaceState(null, "", `/${id}`); applyPanelWidths();
   globalThis.CovenantMobile?.roomSelected();
   const target = messages.focus_id ? $("#messages").querySelector(`:scope > [data-id="${messages.focus_id}"]`) : null;
@@ -354,8 +368,26 @@ async function selectRoom(id) {
     target.setAttribute("tabindex", "-1"); target.focus({preventScroll: true});
     updateScrollBottomButton();
   } else scrollBottom();
+  state.page.lastTop = $("#message-scroll").scrollTop;
   markCurrentRoomRead();
-  loadOlderNearTop();
+  fillShortPage();
+}
+// A focused response pages forward from the mention. A regular response pages
+// backward from the tail. Only the former can have a gap below the last row.
+function showMessagePage(result) {
+  state.cursor = result.next_cursor;
+  state.first = result.messages[0]?.id || 0;
+  state.page = {
+    articles: new Map(), hasNewer: Boolean(result.focus_id && result.has_more),
+    latestAgentId: state.rooms.find(r => r.id === state.room.id)?.latest_agent_message_id || 0,
+    lastTop: 0, loadingNewer: false, jumping: false
+  };
+  pendingScrollActivity = false;
+  $("#messages").replaceChildren();
+  $("#load-older").hidden = !(result.has_older ?? result.has_more);
+  $("#load-older").disabled = false;
+  appendMessages(result.messages, false);
+  $("#no-messages").hidden = result.messages.length > 0;
 }
 function clearMessageHighlight() {
   for (const message of $("#messages").querySelectorAll(".message-unread-focus")) {
@@ -368,7 +400,7 @@ $(".chat-column").addEventListener("click", clearMessageHighlight);
 let pendingScrollActivity = false;
 function updateScrollBottomButton() {
   const box = $("#message-scroll");
-  const away = Boolean(state.me && state.room && box.scrollHeight - box.scrollTop - box.clientHeight >= 100);
+  const away = Boolean(state.me && state.room && (state.page?.hasNewer || box.scrollHeight - box.scrollTop - box.clientHeight >= 100));
   $("#back-to-bottom").hidden = !away;
   if (!away) pendingScrollActivity = false;
   $("#scroll-new-activity").hidden = !pendingScrollActivity;
@@ -377,10 +409,22 @@ function scrollBottom() {
   const box = $("#message-scroll"); box.scrollTop = box.scrollHeight;
   updateScrollBottomButton();
 }
-$("#back-to-bottom").onclick = () => {
+async function goToLatest(focus = true) {
+  const page = state.page, generation = state.generation;
+  if (!state.room || !page || page.jumping) return;
+  if (page.hasNewer) {
+    page.jumping = true;
+    try {
+      const result = await api(`/api/rooms/${state.room.id}/messages?before=9223372036854775807&limit=${FIRST_PAGE}`);
+      if (page !== state.page || generation !== state.generation) return;
+      showMessagePage(result);
+    } finally {page.jumping = false;}
+  }
   scrollBottom(); markCurrentRoomRead();
-  $("#message-scroll").focus({preventScroll: true});
-};
+  fillShortPage();
+  if (focus) $("#message-scroll").focus({preventScroll: true});
+}
+$("#back-to-bottom").onclick = () => goToLatest().catch(error => toast(error.message));
 $("#message-scroll").addEventListener("scroll", updateScrollBottomButton, {passive: true});
 const scrollBottomObserver = new ResizeObserver(updateScrollBottomButton);
 scrollBottomObserver.observe($("#message-scroll"));
@@ -432,7 +476,10 @@ function senderAvatar(handle) {
   return avatar;
 }
 function refreshMessageAvatars() {
-  for (const label of $("#messages").querySelectorAll(".sender-label[data-handle]")) label.textContent = participantLabel(label.dataset.handle);
+  for (const label of $("#messages").querySelectorAll(".sender-label[data-handle]")) {
+    const name = participantLabel(label.dataset.handle);
+    if (label.textContent !== name) label.textContent = name;
+  }
   for (const node of $("#messages").querySelectorAll(".avatar[data-sender]")) {
     if (node.dataset.avatar !== agentAvatarId(node.dataset.sender)) node.replaceWith(senderAvatar(node.dataset.sender));
   }
@@ -448,6 +495,7 @@ function updateMessageReceipts(article, receipts) {
   const expanded = new Set(Array.from(container.querySelectorAll("details[open]")).map(node => node.dataset.handle));
   const focusedHandle = container.contains(document.activeElement) ? document.activeElement.closest("details")?.dataset.handle : null;
   container.dataset.snapshot = snapshot;
+  article.dataset.pendingReceipt = String(Boolean(receipts?.some(r => r.status !== "answered" && !r.revoked)));
   container.replaceChildren();
   if (!receipts?.length) {
     container.append(element("span", "receipt-unavailable", "Delivery tracking unavailable"));
@@ -476,14 +524,16 @@ function updateMessageReceipts(article, receipts) {
     if (focusedHandle === receipt.handle) summary.focus({preventScroll: true});
   }
 }
-async function refreshReceipts(roomId, generation) {
-  const articles = Array.from($("#messages").querySelectorAll(".operator-message"));
+async function refreshReceipts(roomId, generation, participantsChanged = false) {
+  const page = state.page;
+  const selector = participantsChanged ? ".operator-message" : '.operator-message[data-pending-receipt="true"]';
+  const articles = Array.from($("#messages").querySelectorAll(selector));
   for (let offset = 0; offset < articles.length; offset += 100) {
     const batch = articles.slice(offset, offset + 100);
     let result;
     try { result = await api(`/api/rooms/${roomId}/message-receipts?ids=${batch.map(a => a.dataset.id).join(",")}`); }
     catch (error) { if (error.status === 404) return; throw error; }
-    if (generation !== state.generation || !state.me) return;
+    if (generation !== state.generation || page !== state.page || !state.me) return;
     const scroll = $("#message-scroll"), stick = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 100;
     for (const article of batch) updateMessageReceipts(article, result.receipts[article.dataset.id] || []);
     if (stick) scrollBottom();
@@ -528,19 +578,24 @@ $("#cancel-reply").onclick = cancelReply;
 async function loadThread(details) {
   const view = threadViews.get(details);
   if (!view || view.busy || !details.open || view.generation !== state.generation) return;
-  view.busy = true; view.moreButton.disabled = true; view.error.textContent = "";
+  view.busy = true;
+  const retrying = Boolean(view.error.textContent);
+  if (!view.moreButton.hidden) view.moreButton.disabled = true;
+  if (retrying) view.error.textContent = "";
   try {
     const result = await api(`/api/rooms/${view.roomId}/threads/${view.messageId}?after=${view.cursor}&limit=20`);
     if (view.generation !== state.generation || !state.me || !details.isConnected) return;
+    if (view.loaded && !retrying && !result.messages.length && view.more === result.has_more) return;
     if (!view.loaded && result.root.id !== view.messageId) {
       view.body.append(element("p", "thread-root-label", "Thread started here"), renderMessage(result.root, true));
     }
     for (const message of result.messages) {
       if (!view.body.querySelector(`[data-id="${message.id}"]`)) {
-        view.body.append(renderMessage(message, true)); view.count++;
+        const article = renderMessage(message, true);
+        groupMessage(article, view.body.lastElementChild);
+        view.body.append(article); view.count++;
       }
     }
-    groupMessages(view.body);
     view.loaded = true; view.cursor = result.next_cursor; view.more = result.has_more;
     view.summary.textContent = `Thread · ${view.count}${view.more ? "+" : ""} ${view.count === 1 && !view.more ? "reply" : "replies"}`;
     view.moreButton.hidden = !view.more; view.moreButton.textContent = "Load more replies";
@@ -551,7 +606,7 @@ async function loadThread(details) {
     if (view.generation !== state.generation || !state.me) return;
     view.error.textContent = error.status === 404 ? "Thread unavailable. Update the server to enable threads." : error.message;
     view.moreButton.hidden = false; view.moreButton.textContent = "Retry";
-  } finally {view.busy = false; view.moreButton.disabled = false;}
+  } finally {view.busy = false; if (view.moreButton.disabled) view.moreButton.disabled = false;}
 }
 async function refreshThreads() {
   for (const details of $("#messages").querySelectorAll(".message-thread[open]")) {
@@ -559,30 +614,10 @@ async function refreshThreads() {
     if (view && !view.more) await loadThread(details);
   }
 }
-function refreshThreadControls() {
-  const articles = Array.from($("#messages").children);
-  const linked = new Set();
-  for (const article of articles) {
-    if (article.dataset.replyTo) linked.add(article.dataset.replyTo);
-    if (article.dataset.threadRoot) linked.add(article.dataset.threadRoot);
-  }
-  for (const article of articles) {
-    const details = article.querySelector(":scope > .message-main > .message-actions > .message-thread");
-    if (!details) continue;
-    const hasThread = article.dataset.hasThread === "true" || !!article.dataset.replyTo || linked.has(article.dataset.id);
-    details.hidden = !hasThread;
-    details.parentElement.classList.toggle("has-thread", hasThread);
-  }
-}
-function groupMessages(container) {
-  let previous = null;
-  for (const article of container.children) {
-    if (!article.classList.contains("message")) {previous = null; continue;}
-    const elapsed = previous ? Number(article.dataset.createdAt) - Number(previous.dataset.createdAt) : NaN;
-    const grouped = !!previous && article.dataset.groupKey === previous.dataset.groupKey && elapsed >= 0 && elapsed < 300;
-    article.classList.toggle("message-continuation", grouped);
-    previous = article;
-  }
+function groupMessage(article, previous) {
+  const elapsed = previous ? Number(article.dataset.createdAt) - Number(previous.dataset.createdAt) : NaN;
+  const grouped = !!previous && article.dataset.groupKey === previous.dataset.groupKey && elapsed >= 0 && elapsed < 300;
+  article.classList.toggle("message-continuation", grouped);
 }
 function renderMessage(message, inThread = false) {
   const own = message.sender === "operator";
@@ -600,7 +635,6 @@ function renderMessage(message, inThread = false) {
   bubble.append(routing);
   const {recipients, body} = CovenantMarkdown.splitRecipients(message.text);
   article.dataset.createdAt = message.created_at;
-  article.dataset.hasThread = String(!!message.has_thread);
   if (message.reply_to) article.dataset.replyTo = message.reply_to;
   if (message.thread_root) article.dataset.threadRoot = message.thread_root;
   article.dataset.groupKey = JSON.stringify([message.sender, [...new Set(recipients)].sort(), message.reply_to || null]);
@@ -643,47 +677,108 @@ function renderMessage(message, inThread = false) {
   }
   return article;
 }
-function appendMessages(messages) {
-  let added = false;
-  const scroll = $("#message-scroll"), stick = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 100;
+// Pages are contiguous and chronological. Only the new rows, their immediate
+// neighbour and the parents of new replies can change grouping or thread UI.
+function insertMessages(messages, prepend = false) {
+  const list = $("#messages"), index = state.page.articles;
+  const fragment = document.createDocumentFragment();
+  let previous = prepend ? null : list.lastElementChild;
   for (const message of messages) {
-    if (!$("#messages").querySelector(`:scope > [data-id="${message.id}"]`)) {
-      $("#messages").append(renderMessage(message)); added = true;
+    if (index.has(message.id)) continue;
+    const article = renderMessage(message);
+    index.set(message.id, article);
+    groupMessage(article, previous);
+    previous = article;
+    fragment.append(article);
+    for (const id of [message.reply_to, message.thread_root]) {
+      if (!id) continue;
+      const details = index.get(id)?.querySelector(".message-thread");
+      if (details?.hidden) {
+        details.hidden = false;
+        details.parentElement.classList.add("has-thread");
+      }
     }
-    if (!state.first) state.first = message.id;
   }
-  refreshThreadControls();
-  groupMessages($("#messages"));
-  $("#no-messages").hidden = $("#messages").children.length > 0;
+  if (!fragment.childElementCount) return false;
+  if (prepend && list.firstElementChild) groupMessage(list.firstElementChild, previous);
+  if (prepend) list.prepend(fragment);
+  else list.append(fragment);
+  state.first = Number(list.firstElementChild.dataset.id);
+  return true;
+}
+function appendMessages(messages, follow = true) {
+  if (!messages.length) return;
+  const scroll = $("#message-scroll");
+  const stick = follow && scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 100;
+  if (!insertMessages(messages)) return;
+  $("#no-messages").hidden = true;
   if (stick) scrollBottom();
   else {
-    if (added) pendingScrollActivity = true;
+    if (follow) pendingScrollActivity = true;
     updateScrollBottomButton();
   }
 }
-// Long chats open with only their newest messages; older pages load as the operator scrolls up,
-// so phones never have to build and paint the whole history at once.
-let olderLoading = null;
 async function loadOlder() {
-  const generation = state.generation, room = state.room;
-  if (!room || olderLoading === generation || $("#load-older").hidden) return;
-  olderLoading = generation; $("#load-older").disabled = true;
-  try {const result = await api(`/api/rooms/${room.id}/messages?before=${state.first}&limit=${OLDER_PAGE}`); if (generation !== state.generation) return;
-    const scroll = $("#message-scroll"), oldHeight = scroll.scrollHeight, fragment = document.createDocumentFragment();
-    result.messages.forEach(m => fragment.append(renderMessage(m))); $("#messages").prepend(fragment);
-    refreshThreadControls();
-    groupMessages($("#messages"));
-    state.first = result.messages[0]?.id || state.first; $("#load-older").hidden = !result.has_more;
-    scroll.scrollTop += scroll.scrollHeight - oldHeight;
-  } catch(error) {if (generation === state.generation) toast(error.message); return;}
-  finally {if (olderLoading === generation) {olderLoading = null; $("#load-older").disabled = false;}}
-  if (generation === state.generation) loadOlderNearTop();
+  const generation = state.generation, room = state.room, page = state.page;
+  if (!room || !page || page.loadingOlder || page.jumping || $("#load-older").hidden) return;
+  page.loadingOlder = true; $("#load-older").disabled = true;
+  try {
+    const result = await api(`/api/rooms/${room.id}/messages?before=${state.first}&limit=${OLDER_PAGE}`);
+    if (generation !== state.generation || page !== state.page || page.jumping) return;
+    const box = $("#message-scroll"), anchor = $("#messages").firstElementChild;
+    const top = anchor.getBoundingClientRect().top;
+    insertMessages(result.messages, true);
+    $("#load-older").hidden = !result.has_more;
+    // Correct only the remaining shift after native browser scroll anchoring.
+    const delta = anchor.getBoundingClientRect().top - top;
+    box.scrollTop += delta;
+    page.lastTop = box.scrollTop;
+  } catch(error) {
+    if (page === state.page && generation === state.generation) toast(error.message);
+    return;
+  } finally {
+    page.loadingOlder = false;
+    if (page === state.page) $("#load-older").disabled = false;
+  }
+  fillShortPage();
 }
 function loadOlderNearTop() {
   if (state.room && !$("#load-older").hidden && $("#message-scroll").scrollTop < 600) loadOlder();
 }
+async function loadNewer() {
+  const page = state.page, generation = state.generation;
+  if (!page?.hasNewer || page.loadingNewer || page.jumping) return;
+  page.loadingNewer = true;
+  try {
+    const result = await api(`/api/rooms/${state.room.id}/messages?after=${state.cursor}&limit=${OLDER_PAGE}`);
+    if (page !== state.page || generation !== state.generation || page.jumping) return;
+    appendMessages(result.messages, false);
+    state.cursor = result.next_cursor;
+    page.hasNewer = result.has_more;
+    updateScrollBottomButton();
+    markCurrentRoomRead();
+  } catch(error) {
+    if (page === state.page && generation === state.generation) toast(error.message);
+    return;
+  } finally {page.loadingNewer = false;}
+  fillShortPage();
+}
+function fillShortPage() {
+  const box = $("#message-scroll");
+  if (!box.clientHeight || box.scrollHeight > box.clientHeight + 1) return;
+  if (state.page?.hasNewer) loadNewer();
+  else loadOlderNearTop();
+}
 $("#load-older").onclick = () => loadOlder();
-$("#message-scroll").addEventListener("scroll", loadOlderNearTop, {passive:true});
+$("#message-scroll").addEventListener("scroll", () => {
+  const page = state.page, box = $("#message-scroll");
+  if (!page) return;
+  if (box.scrollTop === page.lastTop) return;
+  const down = box.scrollTop > page.lastTop;
+  page.lastTop = box.scrollTop;
+  if (down && page.hasNewer && box.scrollHeight - box.clientHeight - box.scrollTop < 400) loadNewer();
+  else if (!down) loadOlderNearTop();
+}, {passive:true});
 function seenText(agent) {
   if (agent.revoked) return "Access revoked";
   if (!agent.joined_at) return "Waiting to join";
@@ -706,10 +801,24 @@ async function releaseFileLock(lockId, roomId, button) {
   } catch (error) {toast(error.message);}
   finally {releasingFileLocks.delete(lockId); button.disabled = false;}
 }
+function timeRemaining(interval) {
+  const seconds = Math.max(0, Math.ceil(interval)), minutes = Math.floor(seconds / 60);
+  return minutes ? `Expires in ${minutes}m ${seconds % 60}s` : `Expires in ${seconds}s`;
+}
 function renderFileLocks(result, roomId = state.room?.id) {
   const list = $("#file-lock-list"), empty = $("#file-lock-empty");
-  list.replaceChildren();
   const locks = result?.locks || [];
+  const signature = JSON.stringify([roomId, !!result, result?.truncated, locks]);
+  if (list.lockSignature === signature) {
+    locks.forEach((lock, i) => {
+      const expiry = list.children[i].querySelector(".file-lock-expiry");
+      const text = timeRemaining(lock.expires_at - result.server_time);
+      if (expiry.textContent !== text) expiry.textContent = text;
+    });
+    return;
+  }
+  list.lockSignature = signature;
+  list.replaceChildren();
   $("#file-lock-count").textContent = result ? `${locks.length}${result.truncated ? "+" : ""}` : "";
   $("#file-lock-limit").hidden = !result?.truncated;
   empty.hidden = locks.length > 0;
@@ -719,10 +828,7 @@ function renderFileLocks(result, roomId = state.room?.id) {
     const owner = element("strong", "file-lock-owner", lock.owner);
     const colors = senderColors(lock.owner); owner.style.color = colors.foreground;
     const path = element("code", "file-lock-path", lock.path); path.title = lock.path;
-    const seconds = Math.max(0, Math.ceil(lock.expires_at - result.server_time));
-    const minutes = Math.floor(seconds / 60), remainder = seconds % 60;
-    const remaining = minutes ? `${minutes}m ${remainder}s` : `${seconds}s`;
-    const expiry = element("time", "file-lock-expiry", `Expires in ${remaining}`);
+    const expiry = element("time", "file-lock-expiry", timeRemaining(lock.expires_at - result.server_time));
     expiry.dateTime = new Date(lock.expires_at * 1000).toISOString();
     expiry.title = `Expires ${new Date(lock.expires_at * 1000).toLocaleString()}`;
     const exact = element("span", "file-lock-exact", new Date(lock.expires_at * 1000).toLocaleTimeString());
@@ -751,7 +857,7 @@ function renderAgents() {
     const status = element("small", "participant-status", "Status loading…"); status.dataset.agentId = agent.id;
     info.append(name);
     if (agent.display_name) info.append(element("small", "", "@" + agent.handle));
-    info.append(status, element("small", "", seenText(agent)));
+    info.append(status, element("small", "participant-seen", seenText(agent)));
     globalThis.CovenantParticipantStatus?.paint(agent.id, dot, status);
     const approval = element("small", "approval-connection", "Approvals: setup required");
     approval.dataset.agentId = agent.id;
@@ -788,7 +894,7 @@ $("#archive-room").onclick = () => roomAction(state.room.status === "archived" ?
 function clearConversation() {
   clearReplyTarget();
   hideMentions();
-  state.generation++; state.room = null; state.agents = []; state.cursor = 0; state.first = 0; state.pending = null; applyPanelPreferences();
+  state.generation++; state.room = null; state.agents = []; state.cursor = 0; state.first = 0; state.page = null; state.pending = null; applyPanelPreferences();
   $("#messages").replaceChildren(); $("#agent-list").replaceChildren(); resetComposer();
   clearInvite(); document.querySelectorAll("dialog[open]").forEach(d => d.close());
   $("#conversation").hidden = true; $("#empty-state").hidden = true;
@@ -1070,9 +1176,13 @@ $("#message-form").addEventListener("submit", async (event) => {
   if (!composerRecipients.length && !/^@[a-z]/.test(text)) {$("#message-error").textContent = "Choose a recipient with @ before sending."; $("#add-recipient").focus(); return;}
   const replyTo = state.replyTo?.id || null;
   if (!state.pending || state.pending.text !== text || state.pending.room !== room.id || state.pending.reply_to !== replyTo) state.pending = {room: room.id, text, reply_to: replyTo, client_message_id: crypto.randomUUID()};
-  const pending = state.pending; $("#send-message").disabled = true; $("#message-error").textContent = "";
+  const pending = state.pending, generation = state.generation; $("#send-message").disabled = true; $("#message-error").textContent = "";
   try {await api(`/api/rooms/${room.id}/messages`, {method: "POST", body: JSON.stringify({text, client_message_id: pending.client_message_id, ...(pending.reply_to ? {reply_to: pending.reply_to} : {})})});
-    if (state.room?.id === room.id) {if (composeMessage() === text && (state.replyTo?.id || null) === pending.reply_to) {resetComposer(); clearReplyTarget();} if (state.pending === pending) state.pending = null; await refreshCurrent(); scrollBottom();}
+    if (generation !== state.generation || state.room?.id !== room.id) return;
+    if (composeMessage() === text && (state.replyTo?.id || null) === pending.reply_to) {resetComposer(); clearReplyTarget();}
+    if (state.pending === pending) state.pending = null;
+    if (!state.page?.hasNewer) await refreshCurrent();
+    if (generation === state.generation && state.room?.id === room.id) await goToLatest(false);
   } catch(error) {if (state.room?.id === room.id) $("#message-error").textContent = error.message;}
   finally {$("#send-message").disabled = state.room?.status === "archived";}
 });
@@ -1089,23 +1199,50 @@ $("#message-text").addEventListener("keydown", event => {
   }
   if (event.key === "Enter" && !event.shiftKey && !globalThis.CovenantMobile?.isMobile) {event.preventDefault(); if (!$("#send-message").disabled) $("#message-form").requestSubmit();}
 });
+function participantSignature(agents) {
+  return JSON.stringify(agents.map(a => [a.id, a.handle, a.display_name, a.aliases, a.avatar_id, a.revoked]));
+}
 async function refreshCurrent() {
   if (!state.room || !state.me) return;
-  const id = state.room.id, generation = state.generation;
+  const id = state.room.id, generation = state.generation, page = state.page, cursor = state.cursor;
   let room, result;
-  try { [room, result] = await Promise.all([api(`/api/rooms/${id}`), api(`/api/rooms/${id}/messages?after=${state.cursor}`)]); }
-  catch (error) {
+  try {
+    // When focused on an old mention, the next page is history, not live traffic.
+    [room, result] = await Promise.all([api(`/api/rooms/${id}`),
+      page?.hasNewer ? null : api(`/api/rooms/${id}/messages?after=${cursor}&limit=${OLDER_PAGE}`)]);
+  } catch (error) {
     if (generation !== state.generation || state.room?.id !== id || !state.me) return;
     if (error.status === 404) {clearConversation(); await refreshRooms(); return;}
     throw error;
   }
-  if (generation !== state.generation || state.room?.id !== id || !state.me) return;
-  updateRoom(room); state.agents = room.agents; renderAgents(); refreshMessageAvatars();
-  if (!$("#mention-picker").hidden) updateMentions();
-  appendMessages(result.messages); state.cursor = Math.max(state.cursor, result.next_cursor); markCurrentRoomRead();
+  if (generation !== state.generation || state.room?.id !== id || page !== state.page || !state.me) return;
+  const participantsChanged = participantSignature(state.agents) !== participantSignature(room.agents);
+  const statusChanged = state.room.status !== room.status;
+  state.agents = room.agents;
+  updateRoom(room);
+  if (participantsChanged || statusChanged) renderAgents();
+  else {
+    $("#agent-list").querySelectorAll(".participant-seen").forEach((line, i) => {
+      const seen = seenText(state.agents[i]);
+      if (line.textContent !== seen) line.textContent = seen;
+    });
+  }
+  if (participantsChanged) {
+    refreshMessageAvatars();
+    syncComposer(false);
+    if (!$("#mention-picker").hidden) updateMentions();
+  }
+  if (result && cursor === state.cursor && result.messages.length) {
+    page.hasNewer = result.has_more;
+    if (page.hasNewer) pendingScrollActivity = true;
+    appendMessages(result.messages, !page.hasNewer);
+    state.cursor = result.next_cursor;
+    fillShortPage();
+  }
+  markCurrentRoomRead();
   await refreshThreads();
-  if (generation !== state.generation || state.room?.id !== id) return;
-  await refreshReceipts(id, generation);
+  if (generation !== state.generation || state.room?.id !== id || page !== state.page) return;
+  await refreshReceipts(id, generation, participantsChanged);
 }
 async function refresh() {
   if (!state.me || state.loading) return; state.loading = true;

@@ -58,3 +58,10 @@ test('room refresh clears a removed room and preserves a room moved into the sel
  f.state.room={id:'archive',status:'archived'};f.setRows([f.state.room]);await f.ctx.setFilter(true);
  assert.equal(f.state.room.id,'archive');assert.equal(f.cleared,1);
 });
+
+test('the end of an unread page is not the end of the room',()=>{
+ const f=fixture();f.state.page={hasNewer:true};f.ctx.markCurrentRoomRead();
+ assert.equal(f.stored.size,0);
+ f.state.page.hasNewer=false;f.ctx.markCurrentRoomRead();
+ assert.equal(JSON.parse(f.stored.get('covenant-read:operator')).room,12);
+});
